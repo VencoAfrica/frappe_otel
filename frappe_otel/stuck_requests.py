@@ -90,10 +90,10 @@ class _Request:
     def __init__(self, runner, environ):
         self.runner = runner
         self.started = time.monotonic()
-        self.site = environ.get("HTTP_HOST", "")
-        self.method = environ.get("REQUEST_METHOD", "")
+        self.site = environ.get("HTTP_HOST") or ""
+        self.method = environ.get("REQUEST_METHOD") or ""
         # No query string: it can carry keys or tokens.
-        self.path = _route(environ.get("PATH_INFO", ""))
+        self.path = _route(environ.get("PATH_INFO") or "")
         self.reported = False
 
 
@@ -199,6 +199,7 @@ class _ClosingBody:
         self._body = body
         self._iterator = None
         self._on_close = on_close
+        self._closed = False
 
     # Its own iterator, so a caller that closes what iter() returned still reaches close() below.
     def __iter__(self):
@@ -210,6 +211,9 @@ class _ClosingBody:
         return next(self._iterator)
 
     def close(self):
+        if self._closed:  # the app's body is closed once, however often the server or a middleware closes this
+            return
+        self._closed = True
         try:
             close = getattr(self._body, "close", None)
             if close is not None:

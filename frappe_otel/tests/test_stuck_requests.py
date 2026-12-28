@@ -118,8 +118,17 @@ class ThreadRequests(unittest.TestCase):
                 closed.append(True)
 
         log = StuckRequestLog(lambda e, s: Body([b"ok"]), threshold=1, interval=1, write=self.records.append)
-        serve(log, ENVIRON)
+        body = log(dict(ENVIRON), None)
+        body.close()
+        body.close()
         self.assertEqual(closed, [True])
+
+    def test_missing_or_none_environ_values(self):
+        log = StuckRequestLog(lambda e, s: [b"ok"], threshold=1, interval=1, write=self.records.append)
+        body = log({"PATH_INFO": None, "HTTP_HOST": None}, None)
+        (request,) = log.in_flight.values()
+        self.assertEqual((request.site, request.method, request.path), ("", "", ""))
+        body.close()
 
     def test_request_that_raises_leaves_no_entry(self):
         def failing(environ, start_response):
