@@ -113,14 +113,16 @@ class StuckRequestLog:
         self.in_flight = {}
         self.checks = 0
         self._checker_pid = None
-        # Thread.start() yields under gevent, so a second request can arrive before _checker_pid is set.
-        self._start_lock = threading.Lock()
+        # Guards in_flight and each request's `reported` (threaded workers: a request can end mid-check) and the
+        # checker start (Thread.start() yields under gevent, so a second request can arrive before it is recorded).
+        self._lock = threading.Lock()
 
     def __call__(self, environ, start_response):
         self._ensure_checker()
         request = _Request(_current_runner(), environ)
         key = id(request)
-        self.in_flight[key] = request
+        with self._lock:
+            self.in_flight[key] = request
         try:
             body = self.app(environ, start_response)
         except BaseException:
@@ -130,19 +132,21 @@ class StuckRequestLog:
         return _ClosingBody(body, lambda: self._finish(key, request))
 
     def _finish(self, key, request):
+        with self._lock:
+            removed = self.in_flight.pop(key, None) is not None
+            reported = request.reported
+        if not (removed and reported):
+            return
         try:
-            if request.reported:
-                self._log("stuck_request_ended", request)
+            self._log("stuck_request_ended", request)
         except Exception as e:  # a failed log line must not replace the response or the app's own error
             _warn("could not log the end of a request: %r" % (e,))
-        finally:
-            self.in_flight.pop(key, None)
 
     def _ensure_checker(self):
         pid = os.getpid()
         if self._checker_pid == pid:
             return
-        with self._start_lock:
+        with self._lock:
             if self._checker_pid == pid:
                 return
             threading.Thread(target=self._check_forever, name="stuck-request-log", daemon=True).start()
@@ -159,10 +163,13 @@ class StuckRequestLog:
     def check(self):
         self.checks += 1
         now = time.monotonic()
-        for request in list(self.in_flight.values()):
-            if not request.reported and now - request.started >= self.threshold:
+        with self._lock:
+            due = [r for r in self.in_flight.values() if not r.reported and now - r.started >= self.threshold]
+            for request in due:
                 request.reported = True
-                self._log("stuck_request", request, stack=_stack_of(request.runner))
+        # Logged outside the lock: a request that ends meanwhile still gets its end line, as reported is set.
+        for request in due:
+            self._log("stuck_request", request, stack=_stack_of(request.runner))
 
     def _log(self, evt, request, stack=None):
         record = {

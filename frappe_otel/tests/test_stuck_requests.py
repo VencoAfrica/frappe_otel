@@ -57,7 +57,7 @@ class ThreadRequests(unittest.TestCase):
         self.release.set()
         t.join(2)
         self.assertEqual([r["evt"] for r in self.records], ["stuck_request", "stuck_request_ended"])
-        self.assertEqual(self.records[1]["in_flight"], 1)  # counted before its own removal, like the first line
+        self.assertEqual(self.records[1]["in_flight"], 0)  # counted after its own removal
         self.assertEqual(self.log.in_flight, {})
 
     def test_fast_request_logs_nothing(self):
@@ -74,8 +74,28 @@ class ThreadRequests(unittest.TestCase):
         time.sleep(0.4)  # a body still being sent counts as the request still running
         self.assertEqual([r["evt"] for r in self.records], ["stuck_request"])
         body.close()
+        body.close()  # a second close (server and middleware both closing) logs nothing more
         self.assertEqual(self.log.in_flight, {})
         self.assertEqual([r["evt"] for r in self.records], ["stuck_request", "stuck_request_ended"])
+
+    def test_request_ending_while_its_stuck_line_is_written_still_gets_its_end_line(self):
+        # A threaded worker can finish a request after check() marks it, while the stuck line is being written.
+        self.release.set()
+        body = self.log(dict(ENVIRON), None)
+        time.sleep(0.3)
+        written = []
+
+        def write_then_finish(record):
+            written.append(record["evt"])
+            if record["evt"] == "stuck_request":
+                body.close()
+
+        self.log.write = write_then_finish
+        (request,) = self.log.in_flight.values()
+        request.reported = False
+        written.clear()
+        self.log.check()
+        self.assertEqual(written, ["stuck_request", "stuck_request_ended"])
 
     def test_app_body_close_is_called(self):
         closed = []
