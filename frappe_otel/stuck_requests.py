@@ -169,7 +169,10 @@ class StuckRequestLog:
                 request.reported = True
         # Logged outside the lock: a request that ends meanwhile still gets its end line, as reported is set.
         for request in due:
-            self._log("stuck_request", request, stack=_stack_of(request.runner))
+            try:
+                self._log("stuck_request", request, stack=_stack_of(request.runner))
+            except Exception as e:  # one bad line must not cost the other stuck requests theirs
+                _warn("could not log a stuck request: %r" % (e,))
 
     def _log(self, evt, request, stack=None):
         record = {

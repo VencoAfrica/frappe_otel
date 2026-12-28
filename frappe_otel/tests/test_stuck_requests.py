@@ -131,6 +131,24 @@ class ThreadRequests(unittest.TestCase):
         self.assertEqual(self.results, [b"ok"])
         self.assertEqual(self.log.in_flight, {})
 
+    def test_one_failing_stuck_line_does_not_cost_the_others_theirs(self):
+        log = StuckRequestLog(lambda e, s: [b"ok"], threshold=0.01, interval=60, write=None)
+        written = []
+
+        def write(record):
+            if not written:
+                written.append("failed")
+                raise BrokenPipeError("log pipe closed")
+            written.append(record["evt"])
+
+        log.write = write
+        bodies = [log(dict(ENVIRON), None) for _ in range(2)]
+        time.sleep(0.05)
+        log.check()
+        self.assertEqual(written, ["failed", "stuck_request"])
+        for body in bodies:
+            body.close()
+
     def test_path_is_cut_after_the_endpoint(self):
         log = StuckRequestLog(lambda e, s: [b"ok"], threshold=1, interval=1, write=self.records.append)
         cases = {
