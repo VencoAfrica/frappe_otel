@@ -33,9 +33,9 @@ DEFAULT_THRESHOLD_SECONDS = 120.0
 DEFAULT_CHECK_SECONDS = 30.0
 # Innermost frames kept: enough to reach from the waiting call back through Frappe to the endpoint.
 MAX_STACK_FRAMES = 80
-# "/api/method/<dotted.path>" and "/api/resource/<DocType>" keep what identifies the endpoint; later segments
-# can be record names (a User is named by its e-mail address) or file names.
-MAX_PATH_SEGMENTS = 3
+# Paths that keep their endpoint name ("/api/method/<dotted.path>", "/api/resource/<DocType>"); every other path
+# keeps its first segment only, since the rest can be a record or file name (a User is named by its e-mail).
+NAMED_ENDPOINT_PREFIXES = ("/api/method/", "/api/resource/")
 
 
 def _env_seconds(name, default):
@@ -45,7 +45,7 @@ def _env_seconds(name, default):
     try:
         seconds = float(value)
     except ValueError:
-        sys.stderr.write("frappe_otel.stuck_requests: %s=%r is not a number, using %s\n" % (name, value, default))
+        _warn("%s=%r is not a number, using %s" % (name, value, default))
         return default
     return seconds if seconds > 0 else default
 
@@ -60,10 +60,18 @@ def _current_runner():
 
 
 def _route(path):
-    segments = path.split("/")  # "/a/b" -> ["", "a", "b"]
-    if len(segments) <= MAX_PATH_SEGMENTS + 1:
+    keep = 4 if path.startswith(NAMED_ENDPOINT_PREFIXES) else 2  # split("/") of "/a/b" is ["", "a", "b"]
+    segments = path.split("/")
+    if len(segments) <= keep:
         return path
-    return "/".join(segments[: MAX_PATH_SEGMENTS + 1]) + "/..."
+    return "/".join(segments[:keep]) + "/..."
+
+
+def _warn(message):
+    try:
+        sys.stderr.write("frappe_otel.stuck_requests: %s\n" % message)
+    except Exception:  # stderr is the last place to report to; a request must not fail over it
+        pass
 
 
 def _stack_of(runner):
@@ -126,7 +134,7 @@ class StuckRequestLog:
             if request.reported:
                 self._log("stuck_request_ended", request)
         except Exception as e:  # a failed log line must not replace the response or the app's own error
-            sys.stderr.write("frappe_otel.stuck_requests: could not log the end of a request: %r\n" % (e,))
+            _warn("could not log the end of a request: %r" % (e,))
         finally:
             self.in_flight.pop(key, None)
 
@@ -146,7 +154,7 @@ class StuckRequestLog:
             try:
                 self.check()
             except Exception as e:  # the checker must outlive a bad entry; say so rather than stop
-                sys.stderr.write("frappe_otel.stuck_requests: check failed: %r\n" % (e,))
+                _warn("check failed: %r" % (e,))
 
     def check(self):
         self.checks += 1

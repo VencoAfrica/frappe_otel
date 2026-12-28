@@ -116,7 +116,12 @@ class ThreadRequests(unittest.TestCase):
         cases = {
             "/api/method/estate_manager.api.x": "/api/method/estate_manager.api.x",
             "/api/resource/User/someone@example.com": "/api/resource/User/...",
-            "/private/files/a/b.pdf": "/private/files/a/...",
+            "/api/resource/User": "/api/resource/User",
+            "/files/someone@example.com": "/files/...",
+            "/private/files/a/b.pdf": "/private/...",
+            "/app/property-unit/A1": "/app/...",
+            "/api/method": "/api/...",
+            "/login": "/login",
             "": "",
         }
         for path, logged in cases.items():
