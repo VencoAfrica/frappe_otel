@@ -207,6 +207,16 @@ class ThreadRequests(unittest.TestCase):
             self.assertEqual(thread.call_count, 2)
 
 
+class Lifetime(unittest.TestCase):
+    def test_fork_hook_does_not_keep_the_middleware_alive(self):
+        import gc
+        import weakref
+
+        ref = weakref.ref(StuckRequestLog(lambda e, s: [b"ok"], threshold=1, interval=1, write=lambda r: None))
+        gc.collect()
+        self.assertIsNone(ref())
+
+
 class Settings(unittest.TestCase):
     def test_environment_sets_threshold_and_interval(self):
         with mock.patch.dict(os.environ, {"STUCK_REQUEST_SECONDS": "300", "STUCK_REQUEST_CHECK_SECONDS": "10"}):

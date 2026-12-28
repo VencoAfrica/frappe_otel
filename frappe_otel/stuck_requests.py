@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 import traceback
+import weakref
 
 try:
     import greenlet
@@ -117,7 +118,15 @@ class StuckRequestLog:
         # checker start (Thread.start() yields under gevent, so a second request can arrive before it is recorded).
         self._lock = threading.Lock()
         if hasattr(os, "register_at_fork"):
-            os.register_at_fork(after_in_child=self._after_fork)
+            # Through a weak reference: the hook lives as long as the process, a middleware need not.
+            ref = weakref.ref(self)
+
+            def after_in_child():
+                log = ref()
+                if log is not None:
+                    log._after_fork()
+
+            os.register_at_fork(after_in_child=after_in_child)
 
     def _after_fork(self):
         # The child has none of the parent's requests or threads; a lock held by a parent thread would stay held.
