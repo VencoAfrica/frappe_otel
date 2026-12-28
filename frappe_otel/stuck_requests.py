@@ -149,6 +149,9 @@ class StuckRequestLog:
         with self._lock:
             if self._checker_pid == pid:
                 return
+            if self._checker_pid is not None:
+                # Forked: entries copied from the parent will never be closed here.
+                self.in_flight.clear()
             threading.Thread(target=self._check_forever, name="stuck-request-log", daemon=True).start()
             self._checker_pid = pid
 
@@ -194,10 +197,17 @@ class _ClosingBody:
 
     def __init__(self, body, on_close):
         self._body = body
+        self._iterator = None
         self._on_close = on_close
 
+    # Its own iterator, so a caller that closes what iter() returned still reaches close() below.
     def __iter__(self):
-        return iter(self._body)
+        return self
+
+    def __next__(self):
+        if self._iterator is None:
+            self._iterator = iter(self._body)
+        return next(self._iterator)
 
     def close(self):
         try:

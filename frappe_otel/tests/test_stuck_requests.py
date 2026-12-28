@@ -97,6 +97,19 @@ class ThreadRequests(unittest.TestCase):
         self.log.check()
         self.assertEqual(written, ["stuck_request", "stuck_request_ended"])
 
+    def test_body_is_its_own_iterator(self):
+        def generate():
+            yield b"a"
+            yield b"b"
+
+        log = StuckRequestLog(lambda e, s: generate(), threshold=1, interval=1, write=self.records.append)
+        body = log(dict(ENVIRON), None)
+        iterator = iter(body)
+        self.assertIs(iterator, body)
+        self.assertEqual(list(iterator), [b"a", b"b"])
+        iterator.close()  # closing what iter() returned still ends the request
+        self.assertEqual(log.in_flight, {})
+
     def test_app_body_close_is_called(self):
         closed = []
 
@@ -214,19 +227,23 @@ import json, os, threading, time
 from frappe_otel.stuck_requests import StuckRequestLog
 records, release = [], threading.Event()
 def app(environ, start_response):
-    if environ["PATH_INFO"] == "/slow":
+    if environ["PATH_INFO"].startswith("/slow"):
         release.wait(5)
     return [b"ok"]
 log = StuckRequestLog(app, threshold=0.2, interval=0.05, write=records.append)
 def serve(path):
     body = log({"HTTP_HOST": "h", "REQUEST_METHOD": "GET", "PATH_INFO": path}, None); b"".join(body); body.close()
 serve("/fast")
+parent = threading.Thread(target=serve, args=("/slow/in-parent",), daemon=True); parent.start()
+time.sleep(0.05)  # in flight in the parent at the fork; the child must not report it
 r, w = os.pipe()
 pid = os.fork()
 if pid == 0:
+    del records[:]
     t = threading.Thread(target=serve, args=("/slow",), daemon=True); t.start()
     time.sleep(0.6); release.set(); t.join(2)
-    os.write(w, json.dumps([x["evt"] for x in records]).encode()); os._exit(0)
+    os.write(w, json.dumps([[x["evt"], x["path"]] for x in records]).encode()); os._exit(0)
+release.set()
 os.close(w); os.waitpid(pid, 0)
 print(os.read(r, 4096).decode())
 """
@@ -258,7 +275,7 @@ class Processes(unittest.TestCase):
     def test_forked_worker_starts_its_own_checker(self):
         code, out, err = run_script(FORK_SCRIPT)
         self.assertEqual(code, 0, err)
-        self.assertEqual(out, '["stuck_request", "stuck_request_ended"]')
+        self.assertEqual(out, '[["stuck_request", "/slow"], ["stuck_request_ended", "/slow"]]')
 
     def test_stuck_greenlet_is_logged_with_its_own_stack(self):
         try:
