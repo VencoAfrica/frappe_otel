@@ -116,6 +116,14 @@ class StuckRequestLog:
         # Guards in_flight and each request's `reported` (threaded workers: a request can end mid-check) and the
         # checker start (Thread.start() yields under gevent, so a second request can arrive before it is recorded).
         self._lock = threading.Lock()
+        if hasattr(os, "register_at_fork"):
+            os.register_at_fork(after_in_child=self._after_fork)
+
+    def _after_fork(self):
+        # The child has none of the parent's requests or threads; a lock held by a parent thread would stay held.
+        self._lock = threading.Lock()
+        self.in_flight.clear()
+        self._checker_pid = None
 
     def __call__(self, environ, start_response):
         self._ensure_checker()
@@ -149,9 +157,6 @@ class StuckRequestLog:
         with self._lock:
             if self._checker_pid == pid:
                 return
-            if self._checker_pid is not None:
-                # Forked: entries copied from the parent will never be closed here.
-                self.in_flight.clear()
             threading.Thread(target=self._check_forever, name="stuck-request-log", daemon=True).start()
             self._checker_pid = pid
 
