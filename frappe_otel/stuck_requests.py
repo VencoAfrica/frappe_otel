@@ -5,9 +5,14 @@ A request that stops between two statements keeps its database transaction open 
 nothing recorded which request it was. Each request older than the threshold is logged once as `stuck_request`
 (site, method, path, age, stack), and again as `stuck_request_ended` when it finishes.
 
+It sees requests that wait (on a socket, lock or queue), which is how these appear: the database shows the
+connection idle. The checker is itself a greenlet, so a request that blocks the whole gevent hub stops it too;
+gevent's own monitor thread reports that case (GEVENT_MONITOR_THREAD_ENABLE, set on client-sites-v13).
+
 Settings, from the environment:
-    STUCK_REQUEST_SECONDS        age at which a request is logged (default 120, gunicorn's --timeout)
+    STUCK_REQUEST_SECONDS        age at which a request is logged (default 120)
     STUCK_REQUEST_CHECK_SECONDS  how often in-flight requests are checked (default 30)
+A request is logged between STUCK_REQUEST_SECONDS and their sum after it starts.
 """
 
 import json
@@ -22,10 +27,15 @@ try:
 except ImportError:  # gthread/sync workers: requests run in threads only.
     greenlet = None
 
+# Matches gunicorn's --timeout. Under gevent that bounds the worker's heartbeat, not a request, so a waiting
+# request is never ended by it; 120 s is still far past any normal request here.
 DEFAULT_THRESHOLD_SECONDS = 120.0
 DEFAULT_CHECK_SECONDS = 30.0
-# Enough to reach from the blocking call back into the app code; the full gevent hub stack is noise.
-MAX_STACK_FRAMES = 40
+# Innermost frames kept: enough to reach from the waiting call back through Frappe to the endpoint.
+MAX_STACK_FRAMES = 80
+# "/api/method/<dotted.path>" and "/api/resource/<DocType>" keep what identifies the endpoint; later segments
+# can be record names (a User is named by its e-mail address) or file names.
+MAX_PATH_SEGMENTS = 3
 
 
 def _env_seconds(name, default):
@@ -49,6 +59,13 @@ def _current_runner():
     return threading.current_thread()
 
 
+def _route(path):
+    segments = path.split("/")  # "/a/b" -> ["", "a", "b"]
+    if len(segments) <= MAX_PATH_SEGMENTS + 1:
+        return path
+    return "/".join(segments[: MAX_PATH_SEGMENTS + 1]) + "/..."
+
+
 def _stack_of(runner):
     if greenlet is not None and isinstance(runner, greenlet.greenlet):
         frame = runner.gr_frame
@@ -67,8 +84,8 @@ class _Request:
         self.started = time.monotonic()
         self.site = environ.get("HTTP_HOST", "")
         self.method = environ.get("REQUEST_METHOD", "")
-        # PATH_INFO only: a query string can carry keys or tokens.
-        self.path = environ.get("PATH_INFO", "")
+        # No query string: it can carry keys or tokens.
+        self.path = _route(environ.get("PATH_INFO", ""))
         self.reported = False
 
 
@@ -78,12 +95,17 @@ class StuckRequestLog:
 
     def __init__(self, app, threshold=None, interval=None, write=None):
         self.app = app
-        self.threshold = threshold or _env_seconds("STUCK_REQUEST_SECONDS", DEFAULT_THRESHOLD_SECONDS)
-        self.interval = interval or _env_seconds("STUCK_REQUEST_CHECK_SECONDS", DEFAULT_CHECK_SECONDS)
+        if threshold is None:
+            threshold = _env_seconds("STUCK_REQUEST_SECONDS", DEFAULT_THRESHOLD_SECONDS)
+        if interval is None:
+            interval = _env_seconds("STUCK_REQUEST_CHECK_SECONDS", DEFAULT_CHECK_SECONDS)
+        self.threshold = threshold
+        self.interval = interval
         self.write = write or _write_stdout
         self.in_flight = {}
         self.checks = 0
         self._checker_pid = None
+        # Thread.start() yields under gevent, so a second request can arrive before _checker_pid is set.
         self._start_lock = threading.Lock()
 
     def __call__(self, environ, start_response):
@@ -92,11 +114,21 @@ class StuckRequestLog:
         key = id(request)
         self.in_flight[key] = request
         try:
-            return self.app(environ, start_response)
-        finally:
-            del self.in_flight[key]
+            body = self.app(environ, start_response)
+        except BaseException:
+            self._finish(key, request)
+            raise
+        # The request stays in flight until the server closes the body, as a streamed response can still block.
+        return _ClosingBody(body, lambda: self._finish(key, request))
+
+    def _finish(self, key, request):
+        try:
             if request.reported:
                 self._log("stuck_request_ended", request)
+        except Exception as e:  # a failed log line must not replace the response or the app's own error
+            sys.stderr.write("frappe_otel.stuck_requests: could not log the end of a request: %r\n" % (e,))
+        finally:
+            self.in_flight.pop(key, None)
 
     def _ensure_checker(self):
         pid = os.getpid()
@@ -137,6 +169,25 @@ class StuckRequestLog:
         if stack is not None:
             record["stack"] = stack
         self.write(record)
+
+
+class _ClosingBody:
+    """The app's response body, with a callback run when the server closes it (PEP 3333 requires the close)."""
+
+    def __init__(self, body, on_close):
+        self._body = body
+        self._on_close = on_close
+
+    def __iter__(self):
+        return iter(self._body)
+
+    def close(self):
+        try:
+            close = getattr(self._body, "close", None)
+            if close is not None:
+                close()
+        finally:
+            self._on_close()
 
 
 def _write_stdout(record):

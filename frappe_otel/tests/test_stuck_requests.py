@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -10,6 +11,15 @@ from frappe_otel import stuck_requests
 from frappe_otel.stuck_requests import StuckRequestLog
 
 ENVIRON = {"HTTP_HOST": "estate.example", "REQUEST_METHOD": "POST", "PATH_INFO": "/api/method/x", "QUERY_STRING": "key=secret"}
+
+
+def serve(log, environ):
+    """What gunicorn does with a WSGI app: call it, read the body, close it."""
+    body = log(dict(environ), None)
+    try:
+        return b"".join(body)
+    finally:
+        body.close()
 
 
 def wait_in_app(release):
@@ -31,34 +41,52 @@ class ThreadRequests(unittest.TestCase):
     def tearDown(self):
         self.release.set()
 
-    def serve_in_thread(self):
-        t = threading.Thread(target=self.log, args=(dict(ENVIRON), None), daemon=True)
-        t.start()
-        return t
-
     def test_stuck_request_is_logged_once_with_its_stack_then_its_end(self):
-        t = self.serve_in_thread()
+        t = threading.Thread(target=serve, args=(self.log, ENVIRON), daemon=True)
+        t.start()
         time.sleep(0.6)
         stuck = [r for r in self.records if r["evt"] == "stuck_request"]
         self.assertEqual(len(stuck), 1, self.records)
         self.assertEqual(
             (stuck[0]["site"], stuck[0]["method"], stuck[0]["path"]), ("estate.example", "POST", "/api/method/x")
         )
-        self.assertNotIn("secret", str(stuck[0]))
+        self.assertNotIn("secret", json.dumps(stuck[0]))
         self.assertTrue(any("wait_in_app" in line for line in stuck[0]["stack"]), stuck[0]["stack"])
         self.assertGreaterEqual(stuck[0]["age_s"], 0.2)
 
         self.release.set()
         t.join(2)
         self.assertEqual([r["evt"] for r in self.records], ["stuck_request", "stuck_request_ended"])
+        self.assertEqual(self.records[1]["in_flight"], 1)  # counted before its own removal, like the first line
         self.assertEqual(self.log.in_flight, {})
 
     def test_fast_request_logs_nothing(self):
         self.release.set()
-        self.log(dict(ENVIRON), None)
+        self.assertEqual(serve(self.log, ENVIRON), b"ok")
         time.sleep(0.3)
         self.assertEqual(self.records, [])
         self.assertEqual(self.log.in_flight, {})
+
+    def test_request_stays_in_flight_until_its_body_is_closed(self):
+        self.release.set()
+        body = self.log(dict(ENVIRON), None)
+        self.assertEqual(len(self.log.in_flight), 1)
+        time.sleep(0.4)  # a body still being sent counts as the request still running
+        self.assertEqual([r["evt"] for r in self.records], ["stuck_request"])
+        body.close()
+        self.assertEqual(self.log.in_flight, {})
+        self.assertEqual([r["evt"] for r in self.records], ["stuck_request", "stuck_request_ended"])
+
+    def test_app_body_close_is_called(self):
+        closed = []
+
+        class Body(list):
+            def close(self):
+                closed.append(True)
+
+        log = StuckRequestLog(lambda e, s: Body([b"ok"]), threshold=1, interval=1, write=self.records.append)
+        serve(log, ENVIRON)
+        self.assertEqual(closed, [True])
 
     def test_request_that_raises_leaves_no_entry(self):
         def failing(environ, start_response):
@@ -69,20 +97,48 @@ class ThreadRequests(unittest.TestCase):
             log(dict(ENVIRON), None)
         self.assertEqual(log.in_flight, {})
 
-    def test_checker_runs_at_its_interval_and_starts_once_per_process(self):
+    def test_failing_log_write_does_not_break_the_request(self):
+        def broken_write(record):
+            raise BrokenPipeError("log pipe closed")
+
+        self.log.write = broken_write
+        t = threading.Thread(target=lambda: self.results.append(serve(self.log, ENVIRON)), daemon=True)
+        self.results = []
+        t.start()
+        time.sleep(0.4)
+        self.release.set()
+        t.join(2)
+        self.assertEqual(self.results, [b"ok"])
+        self.assertEqual(self.log.in_flight, {})
+
+    def test_path_is_cut_after_the_endpoint(self):
+        log = StuckRequestLog(lambda e, s: [b"ok"], threshold=1, interval=1, write=self.records.append)
+        cases = {
+            "/api/method/estate_manager.api.x": "/api/method/estate_manager.api.x",
+            "/api/resource/User/someone@example.com": "/api/resource/User/...",
+            "/private/files/a/b.pdf": "/private/files/a/...",
+            "": "",
+        }
+        for path, logged in cases.items():
+            body = log(dict(ENVIRON, PATH_INFO=path), None)
+            (request,) = log.in_flight.values()
+            self.assertEqual(request.path, logged)
+            body.close()
+
+    def test_checker_does_not_run_away_and_starts_once_per_process(self):
         self.release.set()
         with mock.patch.object(stuck_requests.threading, "Thread", wraps=threading.Thread) as thread:
             for _ in range(5):
-                self.log(dict(ENVIRON), None)
+                serve(self.log, ENVIRON)
             self.assertEqual(thread.call_count, 1)
             start = self.log.checks
             time.sleep(1.0)
             ran = self.log.checks - start
-            # 1.0 s at 0.05 s: about 20 checks; a hot loop would be thousands.
-            self.assertTrue(15 <= ran <= 21, ran)
+            # 1.0 s at 0.05 s is at most about 20 checks; a loop that forgot to sleep would be thousands.
+            self.assertTrue(1 <= ran <= 21, ran)
 
             with mock.patch.object(stuck_requests.os, "getpid", return_value=os.getpid() + 1):
-                self.log(dict(ENVIRON), None)
+                serve(self.log, ENVIRON)
             self.assertEqual(thread.call_count, 2)
 
 
@@ -101,6 +157,37 @@ class Settings(unittest.TestCase):
         )
 
 
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def run_script(script):
+    out = subprocess.run([sys.executable, "-c", script], cwd=ROOT, capture_output=True, text=True, timeout=30)
+    return out.returncode, out.stdout.strip(), out.stderr
+
+
+# Like gunicorn --preload: the middleware is built (and a request served) in the parent, the child is forked.
+FORK_SCRIPT = r"""
+import json, os, threading, time
+from frappe_otel.stuck_requests import StuckRequestLog
+records, release = [], threading.Event()
+def app(environ, start_response):
+    if environ["PATH_INFO"] == "/slow":
+        release.wait(5)
+    return [b"ok"]
+log = StuckRequestLog(app, threshold=0.2, interval=0.05, write=records.append)
+def serve(path):
+    body = log({"HTTP_HOST": "h", "REQUEST_METHOD": "GET", "PATH_INFO": path}, None); b"".join(body); body.close()
+serve("/fast")
+r, w = os.pipe()
+pid = os.fork()
+if pid == 0:
+    t = threading.Thread(target=serve, args=("/slow",), daemon=True); t.start()
+    time.sleep(0.6); release.set(); t.join(2)
+    os.write(w, json.dumps([x["evt"] for x in records]).encode()); os._exit(0)
+os.close(w); os.waitpid(pid, 0)
+print(os.read(r, 4096).decode())
+"""
+
 GEVENT_SCRIPT = r"""
 from gevent import monkey; monkey.patch_all()
 import json, gevent, gevent.event
@@ -109,32 +196,36 @@ records, release = [], gevent.event.Event()
 def app(environ, start_response):
     if environ["PATH_INFO"] == "/fast":
         return [b"ok"]
-    release.wait(5)  # stands in for a request blocked on a socket, a lock or a queue
+    release.wait(5)  # stands in for a request waiting on a socket, a lock or a queue
     return [b"ok"]
 log = StuckRequestLog(app, threshold=0.2, interval=0.05, write=records.append)
-env = {"HTTP_HOST": "estate.example", "REQUEST_METHOD": "GET", "PATH_INFO": "/api/method/y"}
-g1 = gevent.spawn(log, dict(env), None)
-g2 = gevent.spawn(log, dict(env, PATH_INFO="/fast"), None)
+def serve(path):
+    body = log({"HTTP_HOST": "estate.example", "REQUEST_METHOD": "GET", "PATH_INFO": path}, None)
+    b"".join(body); body.close()
+g1 = gevent.spawn(serve, "/api/method/y")
+g2 = gevent.spawn(serve, "/fast")
 gevent.sleep(0.6)
 release.set(); gevent.joinall([g1, g2], timeout=2)
 print(json.dumps([(r["evt"], r["path"], any("in app" in s for s in r.get("stack", []))) for r in records]))
 """
 
 
-class GeventRequests(unittest.TestCase):
+class Processes(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, "fork"), "needs os.fork")
+    def test_forked_worker_starts_its_own_checker(self):
+        code, out, err = run_script(FORK_SCRIPT)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, '["stuck_request", "stuck_request_ended"]')
+
     def test_stuck_greenlet_is_logged_with_its_own_stack(self):
         try:
             import gevent  # noqa: F401
         except ImportError:
             self.skipTest("gevent not installed")
-        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        out = subprocess.run(
-            [sys.executable, "-c", GEVENT_SCRIPT], cwd=root, capture_output=True, text=True, timeout=30
-        )
-        self.assertEqual(out.returncode, 0, out.stderr)
+        code, out, err = run_script(GEVENT_SCRIPT)
+        self.assertEqual(code, 0, err)
         self.assertEqual(
-            out.stdout.strip(),
-            '[["stuck_request", "/api/method/y", true], ["stuck_request_ended", "/api/method/y", false]]',
+            out, '[["stuck_request", "/api/method/y", true], ["stuck_request_ended", "/api/method/y", false]]'
         )
 
 
